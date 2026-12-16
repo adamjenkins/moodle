@@ -237,6 +237,132 @@ final class grade_category_test extends \grade_base_testcase {
         $this->assertFalse($DB->record_exists('grade_items', ['courseid' => $course->id]));
     }
 
+    /**
+     * Test that a category object loaded before its category was deleted does not create a new total.
+     *
+     * This is what a regrade that loaded the categories before a teacher deleted one of them does.
+     */
+    public function test_stale_category_does_not_recreate_its_total(): void {
+        global $DB;
+
+        $course = $this->getDataGenerator()->create_course();
+        $record = $this->getDataGenerator()->create_grade_category([
+            'courseid' => $course->id,
+            'aggregation' => GRADE_AGGREGATE_SUM,
+        ]);
+        $identity = ['courseid' => $course->id, 'itemtype' => 'category', 'iteminstance' => $record->id];
+        $this->assertEquals(1, $DB->count_records('grade_items', $identity));
+
+        // The copy a running regrade holds, loaded before the category is deleted.
+        $stale = \grade_category::fetch(['id' => $record->id]);
+        $category = \grade_category::fetch(['id' => $record->id]);
+        $this->assertTrue($category->delete());
+        $this->assertFalse($DB->record_exists('grade_items', $identity));
+
+        $this->assertFalse($stale->get_grade_item());
+        $this->assertFalse($stale->load_grade_item());
+        $stale->pre_regrade_final_grades();
+        $this->assertTrue($stale->generate_grades());
+        $stale->force_regrading();
+
+        $this->assertFalse($DB->record_exists('grade_items', $identity));
+        $this->assertTrue(grade_regrade_final_grades($course->id));
+        $this->assertFalse($DB->record_exists('grade_items', $identity));
+    }
+
+    /**
+     * Test that orphaned category totals already in the table do not break the tree or a regrade.
+     *
+     * One total points at a category that does not exist, the other has no category at all (as left by
+     * a restore).
+     */
+    public function test_orphaned_totals_do_not_break_tree_or_regrade(): void {
+        global $DB;
+
+        $course = $this->getDataGenerator()->create_course();
+        $category = $this->getDataGenerator()->create_grade_category(['courseid' => $course->id]);
+        $item = $this->getDataGenerator()->create_grade_item(['courseid' => $course->id, 'categoryid' => $category->id]);
+        $grade = new \grade_grade(['itemid' => $item->id, 'userid' => $this->userid, 'finalgrade' => 50], false);
+        $grade->insert();
+
+        $total = $DB->get_record('grade_items', ['itemtype' => 'category', 'iteminstance' => $category->id]);
+        $missing = $DB->get_field_sql('SELECT MAX(id) FROM {grade_categories}') + 1000;
+        $orphanids = [];
+        foreach ([$missing, null] as $iteminstance) {
+            $orphan = clone $total;
+            unset($orphan->id);
+            $orphan->iteminstance = $iteminstance;
+            $orphanids[] = $DB->insert_record('grade_items', $orphan);
+        }
+
+        $coursecategory = \grade_category::fetch_course_category($course->id);
+        $children = $coursecategory->get_children(true);
+        $this->assertDebuggingCalledCount(2);
+        $categories = array_filter($children, fn($child) => $child['type'] == 'category');
+        $this->assertEquals([$category->id], array_values(array_map(fn($child) => $child['object']->id, $categories)));
+        $totals = array_filter($children, fn($child) => $child['type'] == 'categoryitem');
+        $this->assertEmpty(array_intersect($orphanids, array_map(fn($child) => $child['object']->id, $totals)));
+
+        $this->assertNotEmpty(\grade_category::fetch_course_tree($course->id, true));
+        $this->assertTrue(grade_regrade_final_grades($course->id));
+        foreach ($this->getDebuggingMessages() as $debugging) {
+            $this->assertStringContainsString('that does not exist', $debugging->message);
+        }
+        $this->resetDebugging();
+    }
+
+    /**
+     * Test that the normal path is unchanged: one total per category, and nested categories aggregate.
+     */
+    public function test_nested_categories_get_one_total_each_and_regrade(): void {
+        global $DB;
+
+        $course = $this->getDataGenerator()->create_course();
+        $parent = $this->getDataGenerator()->create_grade_category([
+            'courseid' => $course->id,
+            'aggregation' => GRADE_AGGREGATE_SUM,
+        ]);
+        $child = $this->getDataGenerator()->create_grade_category([
+            'courseid' => $course->id,
+            'parent' => $parent->id,
+            'aggregation' => GRADE_AGGREGATE_SUM,
+        ]);
+        foreach ([$parent, $child] as $category) {
+            $identity = ['courseid' => $course->id, 'itemtype' => 'category', 'iteminstance' => $category->id];
+            $this->assertEquals(1, $DB->count_records('grade_items', $identity));
+        }
+
+        $grades = [];
+        foreach ([[$child->id, 100, 80], [$parent->id, 50, 40]] as [$categoryid, $grademax, $finalgrade]) {
+            $item = $this->getDataGenerator()->create_grade_item([
+                'courseid' => $course->id,
+                'categoryid' => $categoryid,
+                'grademax' => $grademax,
+            ]);
+            $grades[] = new \grade_grade([
+                'itemid' => $item->id,
+                'userid' => $this->userid,
+                'rawgrade' => $finalgrade,
+                'rawgrademax' => $grademax,
+                'finalgrade' => $finalgrade,
+            ], false);
+        }
+        foreach ($grades as $grade) {
+            $grade->insert();
+        }
+
+        $this->assertTrue(grade_regrade_final_grades($course->id));
+
+        // Natural aggregation: the child total is 80 / 100, the parent total adds its own item, 120 / 150.
+        foreach ([[$child->id, 100, 80], [$parent->id, 150, 120]] as [$categoryid, $grademax, $finalgrade]) {
+            $total = \grade_item::fetch(['courseid' => $course->id, 'itemtype' => 'category', 'iteminstance' => $categoryid]);
+            $this->assertEquals($grademax, $total->grademax);
+            $grade = $DB->get_field('grade_grades', 'finalgrade', ['itemid' => $total->id, 'userid' => $this->userid]);
+            $this->assertEquals($finalgrade, $grade);
+        }
+        $this->assertEquals(1, $DB->count_records('grade_items', ['courseid' => $course->id, 'itemtype' => 'course']));
+    }
+
     protected function sub_test_grade_category_insert() {
         $course_category = \grade_category::fetch_course_category($this->courseid);
 
