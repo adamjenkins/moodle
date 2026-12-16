@@ -833,6 +833,12 @@ class grade_item extends grade_object {
         } else if ($this->is_category_item() or $this->is_course_item()) {
             // aggregate category grade item
             $category = $this->load_item_category();
+            if (!$category) {
+                // An orphaned total: its category no longer exists, so there is nothing to aggregate.
+                debugging("Skipping grade item {$this->id}: it is the total of a grade category " .
+                    "({$this->iteminstance}) that does not exist.", DEBUG_DEVELOPER);
+                return true;
+            }
             $category->grade_item =& $this;
             if ($category->generate_grades($userid, $progress)) {
                 return true;
