@@ -315,7 +315,7 @@ class grade_category extends grade_object {
 
                     foreach ($items as $item) {
 
-                        if ($item->id == $gradeitem->id) {
+                        if ($gradeitem && $item->id == $gradeitem->id) {
                             continue; // Do not delete course item yet.
                         }
                         $item->delete($source);
@@ -343,7 +343,9 @@ class grade_category extends grade_object {
 
             // Delete all attached grade items and grades, including any duplicates (see
             // MDL-86278 for how that can happen).
-            $params = ['courseid' => $this->courseid, 'itemtype' => $gradeitem->itemtype, 'iteminstance' => $this->id];
+            // The same identity as get_grade_item() uses, so this works even when no item could be loaded.
+            $itemtype = empty($this->parent) ? 'course' : 'category';
+            $params = ['courseid' => $this->courseid, 'itemtype' => $itemtype, 'iteminstance' => $this->id];
             if ($items = grade_item::fetch_all($params)) {
                 foreach ($items as $item) {
                     $item->delete($source);
@@ -458,8 +460,9 @@ class grade_category extends grade_object {
      * Marks this grade categories' associated grade item as needing regrading
      */
     public function force_regrading() {
-        $grade_item = $this->load_grade_item();
-        $grade_item->force_regrading();
+        if ($gradeitem = $this->load_grade_item()) {
+            $gradeitem->force_regrading();
+        }
     }
 
     /**
@@ -494,7 +497,9 @@ class grade_category extends grade_object {
     public function generate_grades($userid=null, ?\core\progress\base $progress = null) {
         global $CFG, $DB;
 
-        $this->load_grade_item();
+        if (!$this->load_grade_item()) {
+            return true; // The category no longer exists, there is nothing to aggregate.
+        }
 
         if ($this->grade_item->is_locked()) {
             return true; // no need to recalculate locked items
@@ -1529,7 +1534,9 @@ class grade_category extends grade_object {
         }
 
         // Find grade items of immediate children (category or grade items) and force site settings.
-        $this->load_grade_item();
+        if (!$this->load_grade_item()) {
+            return; // The category no longer exists.
+        }
         $depends_on = $this->grade_item->depends_on();
 
         // Check to see if the gradebook is frozen. This allows grades to not be altered at all until a user verifies that they
@@ -1642,6 +1649,11 @@ class grade_category extends grade_object {
                 $gradeitem = $child['object']->load_grade_item();
             }
 
+            if (!$gradeitem) {
+                // A child category deleted since the children were fetched.
+                continue;
+            }
+
             if ($gradeitem->gradetype == GRADE_TYPE_NONE || $gradeitem->gradetype == GRADE_TYPE_TEXT) {
                 // Text items and none items do not have a weight.
                 continue;
@@ -1720,6 +1732,11 @@ class grade_category extends grade_object {
                 $gradeitem = $child['object'];
             } else if ($child['type'] == 'category') {
                 $gradeitem = $child['object']->load_grade_item();
+            }
+
+            if (!$gradeitem) {
+                // A child category deleted since the children were fetched.
+                continue;
             }
 
             if ($gradeitem->gradetype == GRADE_TYPE_NONE || $gradeitem->gradetype == GRADE_TYPE_TEXT) {
@@ -2132,6 +2149,12 @@ class grade_category extends grade_object {
         foreach ($items as $item) {
 
             if ($item->itemtype == 'course' or $item->itemtype == 'category') {
+                if ($item->iteminstance === null || !isset($cats[$item->iteminstance])) {
+                    // A total whose category no longer exists: skip it rather than break the whole tree.
+                    debugging("Ignoring grade item {$item->id}: it is the total of a grade category " .
+                        "({$item->iteminstance}) that does not exist in course {$this->courseid}.", DEBUG_DEVELOPER);
+                    continue;
+                }
                 $cats[$item->iteminstance]->sortorder = $item->sortorder;
 
                 if (!$include_category_items) {
@@ -2263,7 +2286,7 @@ class grade_category extends grade_object {
     /**
      * Uses {@link get_grade_item()} to load or create a grade_item, then saves it as $this->grade_item.
      *
-     * @return grade_item
+     * @return grade_item|false The grade item, or false if the category has no ID or no longer exists
      */
     public function load_grade_item() {
         if (empty($this->grade_item)) {
@@ -2275,9 +2298,9 @@ class grade_category extends grade_object {
     /**
      * Retrieves this grade categories' associated grade_item from the database
      *
-     * If no grade_item exists yet, creates one.
+     * If no grade_item exists yet, creates one, unless the category itself no longer exists.
      *
-     * @return grade_item
+     * @return grade_item|false The grade item, or false if the category has no ID or no longer exists
      */
     public function get_grade_item() {
         global $DB;
@@ -2303,8 +2326,13 @@ class grade_category extends grade_object {
 
             try {
                 // Another request may have created the total while we waited for the category lock.
-                $DB->mark_tables_for_primary('grade_items');
+                $DB->mark_tables_for_primary('grade_items', 'grade_categories');
                 if (!$gradeitems = grade_item::fetch_all($params)) {
+                    if (!$DB->record_exists('grade_categories', ['id' => $this->id])) {
+                        // This object outlived its category, deleted since it was loaded (for example while a
+                        // regrade was running). A total created now would be orphaned, so create nothing.
+                        return false;
+                    }
                     $gradeitem = new grade_item($params, false);
                     $gradeitem->gradetype = GRADE_TYPE_VALUE;
                     $gradeitem->insert('system');
@@ -2506,7 +2534,10 @@ class grade_category extends grade_object {
      * @return bool
      */
     public function is_course_category() {
-        $this->load_grade_item();
+        if (!$this->load_grade_item()) {
+            // No item (the category no longer exists): the course category is the one without a parent.
+            return empty($this->parent);
+        }
         return $this->grade_item->is_course_item();
     }
 
