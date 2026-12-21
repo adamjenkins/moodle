@@ -74,7 +74,11 @@ final class fonts_test extends \advanced_testcase {
     }
 
     /**
-     * Noto Sans JP must be reachable, via :lang(ja) rather than --bs-font-sans-serif.
+     * Noto Sans JP must be reachable for Japanese content.
+     *
+     * It is reached through the --bs-font-sans-serif custom property set on :lang(ja), which body,
+     * tooltips and popovers read, and through a font-family rule on the element that carries
+     * lang="ja", for Japanese content inside a page in another language.
      */
     public function test_font_stack_includes_noto_sans_jp(): void {
         $this->resetAfterTest();
@@ -83,8 +87,14 @@ final class fonts_test extends \advanced_testcase {
 
         $this->assertSame(
             1,
-            preg_match('/:lang\(ja\)[^{]*\{\s*font-family:\s*([^;]+);/', $css, $matches),
-            'The compiled editor CSS does not define a :lang(ja) font-family rule.'
+            preg_match('/:lang\(ja\)\s*\{([^}]*)\}/', $css, $block),
+            'The compiled editor CSS does not define a :lang(ja) rule.'
+        );
+
+        $this->assertSame(
+            1,
+            preg_match('/--bs-font-sans-serif:\s*([^;]+);/', $block[1], $matches),
+            'The :lang(ja) rule does not set --bs-font-sans-serif.'
         );
 
         $this->assertStringNotContainsString(
@@ -99,32 +109,39 @@ final class fonts_test extends \advanced_testcase {
         );
 
         $this->assertContains('Noto Sans JP', $stack, 'The :lang(ja) rule is missing Noto Sans JP.');
+
+        $this->assertMatchesRegularExpression(
+            '/\[lang\|="?ja"?\]\s*\{\s*font-family:\s*var\(--bs-font-sans-serif\)/',
+            $css,
+            'The element that carries lang="ja" must apply the Japanese stack.'
+        );
     }
 
     /**
-     * The :lang(ja) rule must not apply to icon elements.
+     * The :lang(ja) rule must not set font-family itself.
+     *
+     * :lang(ja) matches every element of a Japanese page, so a font-family declaration there
+     * replaces the font of every element that sets its own with a class or element selector:
+     * MathJax output renders in the wrong font and is clipped, code loses its monospace font, and
+     * icon fonts render blank.
      */
-    public function test_lang_ja_excludes_icon_elements(): void {
+    public function test_lang_ja_does_not_set_font_family(): void {
         $this->resetAfterTest();
 
         $css = theme_config::load('boost')->editor_scss_to_css();
 
-        $this->assertSame(
-            1,
-            preg_match('/:lang\(ja\):not\(([^)]+)\)\s*\{/', $css, $matches),
-            'The compiled editor CSS does not define an exclusion-guarded :lang(ja) rule.'
+        $this->assertGreaterThan(
+            0,
+            preg_match_all('/:lang\(ja\)[^{]*\{([^}]*)\}/', $css, $blocks),
+            'The compiled editor CSS does not define a :lang(ja) rule.'
         );
 
-        $exclusions = array_map('trim', explode(',', $matches[1]));
-
-        $this->assertContains('.fa', $exclusions, 'Must exclude the .fa class.');
-        $this->assertContains('.fas', $exclusions, 'Must exclude .fas.');
-        $this->assertContains('.far', $exclusions, 'Must exclude .far.');
-        $this->assertContains('.fab', $exclusions, 'Must exclude .fab.');
-        $this->assertContains(
-            '[class*=fa-]',
-            array_map(static fn(string $e): string => str_replace('"', '', $e), $exclusions),
-            'Must exclude any fa-* class (fa-solid, fa-regular, fa-brands, fa-classic, and icon-name classes).'
-        );
+        foreach ($blocks[1] as $declarations) {
+            $this->assertDoesNotMatchRegularExpression(
+                '/(^|[;{\s])font-family\s*:/',
+                $declarations,
+                'A :lang(ja) rule sets font-family, which overrides MathJax, code and icon fonts on Japanese pages.'
+            );
+        }
     }
 }
