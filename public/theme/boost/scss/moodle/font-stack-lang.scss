@@ -3,12 +3,21 @@
 // Load Noto Sans JP only for Japanese content to avoid serving the JP font globally.
 // The font is applied when the content language is resolved as Japanese via lang="ja".
 //
-// Must be imported after Bootstrap: .tooltip and .popover set font-family from
-// --bs-font-sans-serif at the same specificity as :lang(ja), so an earlier rule would lose
-// on source order and Japanese text in tooltips and popovers would fall back to the system font.
+// The stack is switched through Bootstrap's font custom properties, not by setting font-family on
+// :lang(ja). :lang(ja) matches every element inside a lang="ja" element, so a font-family rule on it
+// replaces the font of every element that sets its own: MathJax output (which then renders in the
+// wrong font and is clipped), <code> and <pre>, and icon fonts. Through the custom properties, the
+// elements that use the theme font (body, and tooltips and popovers, which read
+// --bs-font-sans-serif) get the Japanese stack and everything else keeps its own font.
 //
-// Exclude FontAwesome classes, which set their own icon font-family at the same specificity
-// as :lang(ja). Without this, Japanese content can override the icon font and render glyphs blank.
-:lang(ja):not(.fa, .fas, .far, .fab, [class*="fa-"]) {
-    font-family: $font-family-sans-serif-jp;
+// Must be imported after Bootstrap, so that these declarations follow the ones on :root.
+:lang(ja) {
+    --#{$prefix}font-sans-serif: #{inspect($font-family-sans-serif-jp)};
+    --#{$prefix}body-font-family: var(--#{$prefix}font-sans-serif);
+}
+
+// Japanese content inside a page in another language: body has already taken the default stack, so
+// the element marked lang="ja" applies the Japanese stack itself, and its children inherit it.
+[lang|="ja"] {
+    font-family: var(--#{$prefix}font-sans-serif);
 }
